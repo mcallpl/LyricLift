@@ -81,6 +81,59 @@ def grant(resp):
     return resp
 
 
+# Gate throttle (security lockdown, 2026-12-14). The gate password is shared,
+# so wrong tries are counted per connection and a throttled connection is
+# refused BEFORE the password is compared. The address comes from nginx's
+# X-Real-IP (Flask only listens on 127.0.0.1), never X-Forwarded-For. It never
+# locks the gate itself: anyone else, and the ck1pw master key, still get in,
+# and a wait ends by itself after 15 minutes.
+import fcntl
+import json
+import os
+
+_LT_DIR = '/var/lib/peoplestar-login-throttle/lyriclift'
+_LT_WINDOW = 900
+_LT_FAILS = 10
+
+
+def _lt_ip():
+    return (request.headers.get('X-Real-IP') or request.remote_addr or '')[:64]
+
+
+def _lt_path():
+    d = _LT_DIR if os.access(os.path.dirname(_LT_DIR), os.W_OK) else '/tmp/peoplestar-login-throttle-lyriclift'
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, 'ip-' + hashlib.sha256(_lt_ip().encode()).hexdigest() + '.json')
+
+
+def _lt_times(update=False):
+    try:
+        with open(_lt_path(), 'a+') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            try:
+                times = [t for t in json.loads(f.read() or '[]') if isinstance(t, int)]
+            except ValueError:
+                times = []
+            now = int(time.time())
+            times = [t for t in times if t > now - _LT_WINDOW]
+            if update:
+                times.append(now)
+                f.seek(0)
+                f.truncate()
+                f.write(json.dumps(times[-100:]))
+            return times
+    except OSError:
+        return []
+
+
+def _lt_wait():
+    times = sorted(_lt_times())
+    if len(times) < _LT_FAILS:
+        return 0
+    return max(1, times[-_LT_FAILS] + _LT_WINDOW - int(time.time()))
+
+
 def _safe_next(raw):
     return raw if raw.startswith('/') and not raw.startswith('//') else '/'
 
@@ -96,8 +149,11 @@ def register_gate(app):
     def psgate():
         if request.method == 'POST':
             nxt = _safe_next(request.form.get('next', '/'))
+            if _lt_wait() > 0:
+                return _page(nxt, error=True), 429
             if hmac.compare_digest(request.form.get('password', ''), PASSWORD):
                 return grant(make_response(redirect(nxt)))
+            _lt_times(update=True)
             time.sleep(1)  # slow brute force
             return _page(nxt, error=True), 401
         return _page(_safe_next(request.args.get('next', '/')))
